@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta name="description" content="从 MI350 的 WG 分块走到 MI450 的 OPUS GEMM：单 WG 的 K 循环、WGP 驻留、Cluster 和 Persistent，以及 IOD-aware 放置、重映射和 TDM 读址。可离线推演。">
+<meta name="description" content="从 MI350 的 WG 分块走到 MI450 的 OPUS GEMM：单 WG 的 K 循环、WGP 驻留、Cluster、Persistent 和 Split-K，以及 IOD-aware 放置、重映射和 TDM 读址。可离线推演。">
 <title>MI450 上的 OPUS GEMM｜IOD 优化放在哪？</title>
 <style>
 /* Self-contained engineering notes. The two home colours are also labelled in text. */
@@ -61,8 +61,13 @@ button:hover,select:hover{background:#f4faf9;border-color:#458a84}button:active{
 .rstep{font-size:.96rem;border-top:1px solid var(--line)}.route [role=columnheader]{padding:10px 17px}.rstep>div{padding:15px 17px}.rstep>div+div{border-left:1px solid var(--line)}.rstep>div:first-child{font-size:1rem;font-weight:680;color:var(--ink);background:#f3f7f9}.rstep small{display:block;font-size:.8rem;color:var(--quiet);margin:3px 0 0;font-weight:460}.idx,.same,.badge{color:var(--primary);margin-right:6px;font-weight:680}.same{color:#6f8a99}.rstep .diff{background:#eff9f5}.diff b{color:#006157}.diff a{display:inline-block;white-space:nowrap;font-size:.9em;font-weight:600}.diff code{background:#dceee9}.badge{font-size:1.08em;vertical-align:-.02em}
 /* Matrix multiplication */
 .shapehead{flex-wrap:wrap;gap:5px 18px}.shapehead b{font:600 clamp(1.02rem,1.6vw,1.25rem)/1.5 var(--mono)}.shapehead span,.example,figcaption{font-size:.9rem;color:var(--quiet)}.matrixbox{padding:17px 24px;margin:15px 0 22px}.example{flex-wrap:wrap;gap:4px 16px;border-bottom:1px solid #e2ebec;padding-bottom:11px}.example>span{font-family:var(--mono)}
-.matrices{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr) auto minmax(0,1fr);gap:3%;padding:18px 0 13px;width:95%;margin:0 auto}.matrixpart{text-align:center;font-size:.93rem}.matrixpart>small{color:var(--quiet);display:block}.matrixpart>span{display:block;font-family:var(--mono);font-weight:600;line-height:1.45}.matrixpart strong{color:var(--teal)}.op{font-size:1.85rem;font-weight:520;color:#6c8d9c;align-self:center;padding-bottom:16px}
-.mesh,.accmesh{height:84px;margin:10px 0;border-radius:5px;overflow:hidden}.mesh{position:relative;background:#e6f0f2}.mesh i{position:absolute;inset:0;background:#108273}.ma i{left:25%;width:12.5%}.mb i{top:25%;height:12.5%}.mesh::after{content:'';position:absolute;inset:0;background:linear-gradient(#fff 1px,transparent 1px) 0 0/100% 12.5%,linear-gradient(90deg,#fff 1px,transparent 1px) 0 0/12.5% 100%;box-shadow:inset -1px -1px white}
+.kpair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;margin:16px 0 12px}
+.kstep{--accent:#00675d;--shade:#088376;--wash:#e0f5ef;--start:0%;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.kstep.next{--accent:#85400c;--shade:#d97821;--wash:#ffeed8;--start:25%}
+.khead{display:flex;align-items:center;justify-content:space-between;background:var(--wash);color:var(--accent);padding:8px 13px;gap:5px;flex-wrap:wrap;font-size:.87rem;line-height:1.5}.khead b{color:inherit;font-size:.96rem}
+.kpair .matrices{display:grid;align-items:center;grid-template-columns:1fr auto 1fr auto 1fr;gap:2%;padding:10px 12px 12px;width:100%}
+.matrixpart{text-align:center;font-size:.93rem}.matrixpart>span{display:block;font-family:var(--mono);font-weight:600;line-height:1.45}.matrixpart strong{color:var(--accent)}.matrixpart b strong{margin-left:7px}.op{font-size:1.3rem;font-weight:600;color:#597589;align-self:center}
+.mesh,.accmesh{height:78px;margin:7px 0;border-radius:5px;overflow:hidden}.mesh{position:relative;background:#e4edef}.mesh i{position:absolute;inset:0;background:var(--shade)}.ma i{left:var(--start);width:25%}.mb i{top:var(--start);height:25%}.mesh::after{content:'';position:absolute;inset:0;background:linear-gradient(#fff 1px,transparent 1px) 0 0/100% 25%,linear-gradient(90deg,#fff 1px,transparent 1px) 0 0/25% 100%;box-shadow:inset -1px -1px white}
 .accmesh{display:grid;grid-template-columns:repeat(4,1fr);gap:2px}.accmesh span{display:grid;place-items:center;font:600 .87rem var(--mono);color:#164868;background:#cfe5f7}.accmesh span:nth-child(n+5){background:#dceefa}.matrixbox figcaption{text-align:center;line-height:1.55}
 .sides,.codepair,.decode,.results,.labpair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:30px}.sides p,.codepair p,.decode p{font-size:.97rem}.sides .fine,.codepair .fine{font-size:.865rem}.smalls{margin-top:23px}.smalls h3{font-size:1.08rem}.smalls p{font-size:.94rem;margin-top:6px}
 table{border-collapse:collapse;font-size:.92rem;line-height:1.55;width:100%;text-align:left}.cost{margin-top:9px}th,td{padding:9px 11px;border-bottom:1px solid var(--line);vertical-align:middle}th{background:#e6eef1;font-weight:630}.cost th:last-child,.cost td:last-child{text-align:right;white-space:nowrap}.baseline{margin:0 0 15px;font-size:.96rem}
@@ -91,11 +96,19 @@ sup{font-size:.72em;line-height:0}.print-state{display:none}.skip:not(:focus){cl
 @media(max-width:570px){body{font-size:15px}.wrap{width:91%}.brand svg{width:19px}.brand{gap:7px;font-size:.73rem;letter-spacing:.05em}.print{font-size:.76rem;padding:5px 9px}.hero h1{font-size:clamp(2rem,8.85vw,2.75rem);margin:10px 0 15px}.lede{font-size:.96rem}.heroart{padding:14px 15px}.heroart figcaption{font-size:.96rem}.striplabel,.direction,.heroart>a{font-size:.84rem}.strip{gap:3px}.legend{gap:9px;font-size:.74rem}.title{gap:9px;display:grid;grid-template-columns:33px 1fr;align-items:baseline}.num{font-size:.88rem;min-height:30px;border-radius:6px}.title h2{font-size:1.36rem;letter-spacing:-.02em}.title p{margin:10px 0 0 -42px;font-size:.94rem}.route{background:transparent;border:none;border-radius:0}.rhead{display:none}.rstep{display:block;border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-top:9px}.rstep:first-of-type{margin-top:0}.rstep>div{padding:10px 13px}.rstep>div+div{border-left:0;border-top:1px solid var(--line)}.rstep>div:first-child{padding:8px 13px}.rstep small{display:inline;margin-left:10px}.rstep>div[role=cell]::before{content:'普通';display:inline-block;font-size:.76rem;color:#245882;font-weight:660;margin-right:10px}.rstep>div[role=cell]:last-child::before{content:'IOD';color:var(--teal)}.hint{display:block;font-size:.9rem}.hint>b{display:block;margin-bottom:4px}.shapehead b{font-size:.97rem}.matrixbox{padding:12px 10px}.example>span{font-size:.74rem;word-spacing:-.1em}.matrices{gap:1.5%;grid-template-columns:1fr auto 1fr auto 1.15fr}.matrixpart{font-size:.8rem}.matrixpart>small{font-size:.67rem}.mesh,.accmesh{height:59px}.accmesh span{font-size:.59rem}.op{font-size:1.05rem}.matrixbox figcaption{font-size:.8rem}.cost,.sides p,.codepair p,.decode p,.baseline{font-size:.9rem}.steps li{grid-template-columns:21px 53px 1fr;padding:9px}.steps li span,.note,.fine,.sides .fine,.codepair .fine{font-size:.85rem}.rail{grid-template-columns:1fr;gap:4px}.rail span{white-space:normal}.note{padding:12px}.fold{padding:11px 12px}.fold summary{font-size:.85rem}pre,.opdecode pre{font-size:.76rem;line-height:1.6;padding:12px;white-space:pre;overflow-x:auto;overflow-wrap:normal}.defs div{display:block}.defs p{font-size:.86rem;margin-top:2px}.lab{padding:13px}.labtop h3{font-size:1.05rem}.labtop h3 span{font-size:.72rem}.reset{font-size:.76rem;padding:5px 7px}.controls{padding:10px;gap:8px}.controls label,.controls label:has(#group){flex-basis:43%;font-size:.76rem}.controls select{padding:6px;font-size:.92rem}#trace-controls label{flex-basis:28%}.presets{gap:6px;margin:10px 0}.presets button,.presets span{font-size:.75rem}.presets button{padding:4px 8px}.labpair{margin-top:16px}h4{font-size:.92rem}.labpair p,.lab .jobmath,.lab .formula,.tracepanel p,.caution,.target{font-size:.83rem}.wgmap{gap:3px}.wgmap span{font-size:.78rem;padding:6px 1px}.wgmap small{font-size:.68rem}.seatmap{gap:2px}.seat{font-size:clamp(8px,2.4vw,11px);min-height:22px}.numbers{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 0;padding:11px 0}.numbers div{padding:0 12px}.numbers div:nth-child(odd){border-left:none}.packpaths>div{grid-template-columns:1fr 14px 1.18fr 14px 1fr;gap:3px;font-size:.78rem}.packpaths b{grid-column:1/-1;text-align:left;font-size:.86rem}.equ code{font-size:.79rem}.equ span,.tracehead>span{font-size:.78rem}.tracepanel{padding:10px}.stripe{gap:2px}.stripe span{font-size:.73rem;line-height:2.5}.microlegend{font-size:.72rem;gap:6px 12px}.maphead span{display:block}.compare{font-size:.75rem;line-height:1.45}.compare td,.compare th{padding:7px 3px;overflow-wrap:anywhere}.compare th:first-child{width:34%}.compare td:not(:first-child){white-space:nowrap}.compare th:last-child{width:19%}.addresspair{gap:5px}.addresspair>div{padding:10px 3px}.addresspair b{font-size:.92rem}.addresspair span,.addresspair small{font-size:.71rem}.chosen:after{right:4px;font-size:.73rem}.permutation b{font-size:.91rem}.permutation small{font-size:.73rem}.results{grid-template-columns:1fr;gap:10px}.results strong{font-size:1.3rem}.checks b{font-size:.97rem}.checks p{font-size:.88rem}.checks li::before{flex-basis:25px;height:25px;line-height:25px}footer{font-size:.78rem}}
 @media(max-width:360px){.title h2{font-size:1.26rem}.wrap{width:93%}.heroart{padding:12px}.lab{padding:10px}.labtop h3 span{font-size:.66rem}.matrixpart>small{display:none}.addresspair b{font-size:.86rem}.addresspair .chosen::after{display:none}.microlegend{gap:6px}.compare{font-size:.7rem}.wgmap small{font-size:.63rem}.controls select{font-size:.83rem}}
 @media screen and (max-width:570px){.packpaths i{font-size:.85rem}.title h2{text-wrap:pretty}.opdecode pre,pre{white-space:pre-wrap;overflow-wrap:anywhere}pre code{overflow-wrap:anywhere}}
+@media screen and (max-width:1050px){.kpair{grid-template-columns:1fr;gap:12px}.kpair .matrices{padding:9px 11px}.kpair .mesh,.kpair .accmesh{height:70px}}
+@media screen and (max-width:520px){.kpair{margin:12px 0}.kpair .matrices{gap:1%;padding:8px 5px}.khead{padding:6px 8px;font-size:.75rem}.khead b{font-size:.8rem}.matrixpart b strong{margin-left:2px}.kpair .mesh,.kpair .accmesh{height:50px;margin:4px 0}.kpair .matrixpart{font-size:clamp(.66rem,3.1vw,.87rem)}.kpair .op{font-size:.96rem}.kpair .accmesh span{font-size:clamp(.53rem,2.6vw,.74rem)}.matrixbox figcaption{text-align:left}}
 @media(prefers-reduced-motion:no-preference){:root{scroll-behavior:smooth}}
 /* Print: one chapter per A4 page at the default settings. */
 @media print {
  .print-state{display:block;margin:-1mm 0 3mm;color:#095757;font-size:9pt}
- #wg .title{margin-bottom:2mm}#wg .matrixbox{margin:1.5mm 0 2.8mm;padding:1.2mm 3mm}#wg .matrices{padding:1mm 0}
+ #cluster .title,#cluster .defs{margin-bottom:3mm}#cluster .lab{padding:3mm 4mm}#cluster .labtop{margin-bottom:2mm}
+ #cluster .labpair,#cluster .numbers,#cluster .smalls{margin-top:2.5mm}#cluster .formula,#cluster .jobmath,#cluster .fine{margin-top:1.4mm}
+ #cluster .labpair p,#cluster .smalls p,#cluster .formula,#cluster .jobmath,#split-k p{font-size:9pt;line-height:1.46}
+ #split-k{padding:2mm 3mm;margin-top:2.6mm}#split-k p{margin-top:1mm}
+ #wg .title{margin-bottom:2mm}#wg .matrixbox{margin:1.5mm 0 2.8mm;padding:1.2mm 3mm}#wg .matrices{padding:.9mm 1.4mm;gap:1.2%}
+ #wg .kpair{grid-template-columns:1fr 1fr;margin:1.4mm 0 1.3mm;gap:3mm}#wg .kstep{border-radius:5px}#wg .khead{font-size:7.8pt;padding:.6mm 1.6mm}#wg .khead b{font-size:8.3pt}
+ #wg .matrixpart{font-size:8.5pt;line-height:1.3}#wg .matrixpart b strong{margin-left:3px}#wg .op{font-size:10pt}#wg .accmesh span{font-size:7pt}#wg figcaption{font-size:8.2pt;line-height:1.42}#wg .example{font-size:8.5pt;padding-bottom:.8mm}#wg .example span{font-size:8pt}
  #wg .mesh,#wg .accmesh{height:10mm}#wg .spaced{margin:2.5mm 0 1.3mm}
  #wg .sides p,#wg .baseline{font-size:8.9pt;line-height:1.42;margin-top:1.2mm}
  #wg .cost th,#wg .cost td{padding:1mm 1.5mm}#wg .fine{margin-top:1.5mm;font-size:8.3pt;line-height:1.44}
@@ -158,23 +171,38 @@ sup{font-size:.72em;line-height:0}.print-state{display:none}.skip:not(:focus){cl
 </section>
 <section id="wg" class="spread"><div class="wrap">
   <div class="title"><span class="num">02</span><div><h2>先不管 Cluster，一个 WG 怎么算？</h2><p>延续 MI350 的思路：先定输出矩形，再让这个工作组沿 K 反复取数、累加，最后一次写回。</p></div></div>
-  <div class="shapehead"><b>C[M, N] = A[M, K] × W[N, K]<sup>T</sup></b><span>以下把权重 W 称为 B；数学上 A、W 表示按 scale 还原后的值。</span></div>
-  <figure class="matrixbox">
-    <div class="example"><strong>单矩阵 · 无 split-K</strong><span>M = 64　N = 1,048,576　K = 16,384</span></div>
-    <div class="matrices" role="img" aria-label="一个 WG 用 A 的 64 行 128 列和 B 转置后的 128 行 512 列累加出 64 行 512 列的 C 子块。">
-      <div class="matrixpart"><b>A · FP8</b><div class="mesh ma"><i></i></div><span>64 × <strong>128</strong></span><small>选这 128 个 K</small></div>
-      <div class="op">×</div>
-      <div class="matrixpart"><b>W<sup>T</sup> · FP4</b><div class="mesh mb"><i></i></div><span><strong>128</strong> × 512</span><small>选同一段 K</small></div>
-      <div class="op">→</div>
-      <div class="matrixpart"><b>C · 累加区</b><div class="accmesh"><span>W0</span><span>W1</span><span>W2</span><span>W3</span><span>W4</span><span>W5</span><span>W6</span><span>W7</span></div><span>64 × 512</span><small>示意 2 × 4 个计算 wave</small></div>
+  <div class="shapehead"><b>C[M, N] = A[M, K] × W[N, K]<sup>T</sup></b><span>算一个 C[m,n]，取 A 的第 m 行与 W<sup>T</sup> 的第 n 列做点积。下文 B 指权重侧。</span></div>
+  <figure class="matrixbox" id="ksteps">
+    <div class="example"><strong>同一个 WG：A 向右取列，W<sup>T</sup> 向下取行，累加到同一块 C</strong><span>M = 64　N = 1,048,576　K = 16,384</span></div>
+    <div class="kpair">
+      <div class="kstep" role="img" aria-label="第 1 步，A 的第 0 到 127 列乘以 W 转置的第 0 到 127 行，累加器从零开始。">
+        <div class="khead"><b>第 1 步 · k = 0–127</b><span>从 0 开始累加</span></div>
+        <div class="matrices">
+          <div class="matrixpart"><b>A <strong>K →</strong></b><div class="mesh ma"><i></i></div><span>64 × <strong>128</strong></span></div>
+          <div class="op">×</div>
+          <div class="matrixpart"><b>W<sup>T</sup> <strong>K ↓</strong></b><div class="mesh mb"><i></i></div><span><strong>128</strong> × 512</span></div>
+          <div class="op">→</div>
+          <div class="matrixpart"><b>C · 累加区</b><div class="accmesh"><span>W0</span><span>W1</span><span>W2</span><span>W3</span><span>W4</span><span>W5</span><span>W6</span><span>W7</span></div><span>64 × 512</span></div>
+        </div>
+      </div>
+      <div class="kstep next" role="img" aria-label="第 2 步，A 右移至第 128 到 255 列，W 转置下移至第 128 到 255 行，乘积加到同一个 64 乘 512 的累加区。">
+        <div class="khead"><b>第 2 步 · k = 128–255</b><span>加到上一步的结果上</span></div>
+        <div class="matrices">
+          <div class="matrixpart"><b>A <strong>K →</strong></b><div class="mesh ma"><i></i></div><span>64 × <strong>128</strong></span></div>
+          <div class="op">×</div>
+          <div class="matrixpart"><b>W<sup>T</sup> <strong>K ↓</strong></b><div class="mesh mb"><i></i></div><span><strong>128</strong> × 512</span></div>
+          <div class="op">→</div>
+          <div class="matrixpart"><b>C · 累加区</b><div class="accmesh"><span>W0</span><span>W1</span><span>W2</span><span>W3</span><span>W4</span><span>W5</span><span>W6</span><span>W7</span></div><span>64 × 512</span></div>
+        </div>
+      </div>
     </div>
-    <figcaption>深色条是一个 K 步，比例为示意。取 BM=64、BN=512、BK=128。K 走满 <b>16,384 / 128 = 128 步</b>，才完成一个 64 × 512 输出块。</figcaption>
+    <figcaption>固定 A 的 <b>64 行</b>和 W<sup>T</sup> 的 <b>512 列</b>。每步选同一段 <b>BK = 128</b>，走完 <b>16,384 ÷ 128 = 128 步</b>才写回。<br>图中只放大前 4 段 K。未转置的 W[N,K] 也沿 K 向右；图画的是逻辑坐标，不是预排后的内存地址。</figcaption>
   </figure>
   <div class="sides">
-    <div><h3>线程怎么分</h3><p>同为 256 线程，gfx950 是 4 个 Wave64 落在一个 CU；gfx1250 是 <b>8 个 Wave32</b> 落在一个 WGP，可分布在 4 个 SIMD32 上。TG 和 WG 在这里都是线程块。</p><p>若 8 个 wave 都计算，按 M×N 排成 2×4，每个 wave 负责 32×128。以 16×16×128 的 WMMA 为例，每 wave 每个 K 步需 2×8 = 16 次矩阵指令。若全块同时保留 FP32 累加值，平均是 128 个 DWORD/lane。</p></div>
+    <div><h3>线程怎么分</h3><p>同为 256 线程，gfx950 是 4 个 Wave64 落在一个 CU；gfx1250 是 <b>8 个 Wave32</b> 落在一个 WGP，可分布在 4 个 SIMD32 上。TG 和 WG 在这里都是线程块。</p><p>图中 W0–W7 代表 8 个计算 wave。按 M×N 排成 2×4，每个 wave 负责 32×128。以 16×16×128 的 WMMA 为例，每 wave 每个 K 步需 2×8 = 16 次矩阵指令。若全块同时保留 FP32 累加值，平均是 128 个 DWORD/lane。</p></div>
     <div><h3>每步搬多少</h3><table class="cost"><thead><tr><th>片段</th><th>计算</th><th>有效载荷</th></tr></thead><tbody>
-      <tr><td>A</td><td>64 × 128 × 1 B</td><td>8 KiB</td></tr>
-      <tr><td>B</td><td>512 × 128 × ½ B</td><td>32 KiB</td></tr>
+      <tr><td>A · FP8</td><td>64 × 128 × 1 B</td><td>8 KiB</td></tr>
+      <tr><td>B · FP4</td><td>128 × 512 × ½ B</td><td>32 KiB</td></tr>
       <tr><td>两份 scale</td><td>(64 + 512) × 128 / 32</td><td>2.25 KiB</td></tr>
       <tr><td>合计</td><td>每 32 个值配 1 B scale</td><td><b>42.25 KiB</b></td></tr>
     </tbody></table><p class="fine">假定本步四份输入全经 LDS，未计 pad 与临时区。有效载荷不等于 HBM 实际流量。</p></div>
@@ -206,7 +234,7 @@ store_C(n0, epilogue(acc));</code></pre>
   <p class="fine">上例是计算分区示意。若有专职搬运 wave，线程数要计入它们，输出分片和寄存器预算则按实际参与计算的 wave 重算。<a href="#sources">ISA §§2、5、7、10 ↘</a></p>
 </div></section>
 <section id="cluster" class="spread"><div class="wrap">
-  <div class="title"><span class="num">03</span><div><h2>驻留看一个 WGP，协作看一组 WG</h2><p>先用普通 WG 跑通。要复用同一块 A 或 B、做跨 WG 同步时，再考虑 Cluster；Persistent 则决定发多少个长驻工作组来循环取任务。</p></div></div>
+  <div class="title"><span class="num">03</span><div><h2>驻留看一个 WGP，协作看一组 WG</h2><p>先算有多少输出块，再定几个 WG 合作、启动多少组。下面的实验固定 K = 16,384，不做 Split-K。</p></div></div>
   <div class="defs">
     <div><strong>R · 驻留上限</strong><p>同一个 WGP 上能同时放几个 WG？看寄存器、LDS、wave 槽位等资源。</p></div>
     <div><strong>G · 协作组大小</strong><p>一个 Cluster 里有几个 WG？同一 SE、不同 WGP，至多 16 个。不是永久绑定硬件。</p></div>
@@ -230,11 +258,20 @@ store_C(n0, epilogue(acc));</code></pre>
     <p class="fine">分组图每格是一个 WG；驻留图每列是一个 WGP，同编号属于同一组。横看分组、竖看驻留。虚线格表示未用槽。图示假设派发均衡，不代表固定 WGP 编号或实际驻留。</p>
     <div class="numbers" id="num-output" aria-live="polite"><div>静态上限 R<b id="R">2 WG/WGP</b></div><div>启动的组数 P/G<b id="workers">64</b></div><div>逻辑任务组总数<b id="logical">512</b></div><div>每组循环次数<b id="rounds">8</b></div></div>
     <p id="resource" class="formula">256 线程 = 8 wave。240 VGPR/lane → 每 SIMD 4 wave → 每 WGP 最多 2 WG。2 阶段共 84.5 KiB，向上对齐为 86 KiB，LDS 可容 3 WG。因此 R ≤ 2。</p>
-    <p id="jobmath" class="jobmath">2,048 个输出 WG tile ÷ 4 = 512 个逻辑任务组。启动 256 个 WG ÷ 4 = 64 个工作组簇，静态遍历步长为 64。</p>
+    <p id="jobmath" class="jobmath">2,048 个输出块 ÷ 4 = 512 个逻辑任务组。启动 256 个 WG ÷ 4 = 64 个执行簇，每簇领 8 次任务。</p>
+    <p id="bkwork" class="jobmath">每块走 16,384 ÷ 128 = 128 步 K。每个 WG 共走 8 × 128 = 1,024 步；每换一个 C 块就重新累加。</p>
     <p id="padding" class="caution" hidden></p>
   </div>
-  <div class="sides smalls"><div><h3>Cluster 解决复用</h3><p>沿 N 排的 WG 共用 A，沿 M 排的 WG 共用 B。组播要匹配请求，每个 WG 仍有自己的 LDS。同一 WGP 上同时驻留的 Cluster 成员来自不同组。<b>单个 WG 使用 TDM 并不要求 Cluster。</b></p></div><div><h3>Persistent 解决任务遍历</h3><p>默认例中，64 个 Cluster 分担 512 个逻辑块。普通版的 c=1 依次算 <code>u=1,65,…,449</code>。<b>外层遍历 8 块，每块内层走 128 个 K 步。</b><code>u += 64</code> 来自启动组数，与 R 无关。</p></div></div>
-  <p class="fine">整卡示意按 2 个域 × 4 个 XCC × 2 个 SE × 16 个 WGP 计，4 SIMD/WGP，32 lane/wave，VGPR 按 16 对齐，LDS 按 2 KiB 对齐。上界按每 SIMD min(16, ⌊1024/V⌋) wave、每 WGP 320 KiB LDS 估算，未计额外寄存器、命名 barrier、调度碎片等。后续各节固定回 1×4、256 WG。</p>
+  <div class="sides smalls">
+    <div><h3>Cluster：哪些 WG 协作？</h3><p>沿 N 排的 WG 共用 A，沿 M 排的 WG 共用 B。组播要匹配请求，每个 WG 仍有自己的 LDS。单个 WG 也能用 TDM。若一个 WGP 同时驻留两个成簇的 WG，它们来自不同簇。</p></div>
+    <div><h3>Persistent：每簇领几次任务？</h3><p>默认 1 号簇依次领 <code>1,65,…,449</code>，步长 64 来自启动簇数。若改发 512 个 WG，128 簇各领 4 次，每 WG 走 4 × 128 = 512 步。<b>R = 2 不要求发 512，也不保证更快。</b></p></div>
+  </div>
+  <div class="note" id="split-k">
+    <b>什么时候试 Split-K？沿 K 组簇又做了什么？</b>
+    <p>先看任务数和尾轮。256 个 WG 有 256 个等量整块就能分满一轮。大 K 或整除本身不是判断条件。若输出块少、尾轮很空且每块的 K 足够长，可试分片，再计入同步与归约成本。</p>
+    <p>例如把一个 C 块的 128 步 K 分给 4 个 WG，各算 32 步，最后合并 4 份部分和。普通 Split-K 可用独立归约；<a href="https://github.com/ROCm/aiter/blob/1bba3f6fa03caf95ebc0001ecc570151de82b412/aiter/ops/flydsl/kernels/splitk_fused_epilogue_gfx1250.py#L40-L52">簇内归约</a>把这 4 个 WG 放在同一簇，<b>不再切一次 K</b>。按 M×N×K 记，1×4×4 是 16 个 WG 算 4 个输出块。</p>
+  </div>
+  <p class="fine">整卡示意按 2 个域 × 4 个 XCC × 2 个 SE × 16 个 WGP 计，4 SIMD/WGP，32 lane/wave，VGPR 按 16 对齐，LDS 按 2 KiB 对齐。上界按每 SIMD min(16, ⌊1024/V⌋) wave、每 WGP 320 KiB LDS 估算，未计额外寄存器、命名 barrier、调度碎片等。后续 IOD 示例固定为 1×4×1、256 WG、无 Split-K。</p>
 </div></section>
 <section id="iod" class="spread"><div class="wrap">
   <div class="title"><span class="num">04</span><div><h2>IOD 改的是哪层布局？</h2><p>普通预排解决“这一小块里怎样排列元素”；IOD 还要解决“这一小块放到哪一侧”。把两者合起来，模型加载时就能直接写最终地址。</p></div></div>
@@ -436,7 +473,9 @@ opus::s_wait_tensorcnt&lt;0&gt;();</code></pre>
     set('seats',`均分时每 SE 启动 ${requested/G} 组。${seatsMsg}`);
     set('R',`${R} WG/WGP`); set('workers',fmt(workers)); set('logical',fmt(tasks)); set('rounds',fmt(tasks/workers));
     set('resource',`256 线程 = 8 wave。${V} VGPR/lane → 每 SIMD 最多 ${wSimd} wave → 寄存器允许 ${byRegs} WG/WGP。${stages} 阶段共 ${ldsKiB} KiB，按 2 KiB 对齐为 ${alloc} KiB，LDS 可容 ${byLds} WG。因此 R ≤ ${R}。`);
-    set('jobmath',`${fmt(validWG)} 个有效输出块${pad?` + ${fmt(pad)} 个补位`:''}，每 ${G} 个组成一组，共 ${fmt(tasks)} 个逻辑任务组。启动 ${P} 个 WG ÷ ${G} = ${workers} 组，静态遍历步长为 ${workers}。`);
+    const rounds=tasks/workers, kSteps=16384/128;
+    set('jobmath',`${fmt(validWG)} 个输出块${pad?` + ${fmt(pad)} 个补位`:''}，每 ${G} 个一组，共 ${fmt(tasks)} 个逻辑任务组。启动 ${P} 个 WG ÷ ${G} = ${workers} 个${G===1?'独立 WG':'执行簇'}，各领 ${fmt(rounds)} 次任务。`);
+    set('bkwork',`每块走 16,384 ÷ 128 = ${kSteps} 步 K。每个${pad?'非补位':''} WG 共走 ${fmt(rounds)} × ${kSteps} = ${fmt(rounds*kSteps)} 步；每换一个 C 块就重新累加。`);
     const warn=[];
     if(pad>0) warn.push(`M 只有 ${m} 行，组内 ${cm-activeM} 行 WG 是补位。此时优先尝试 1×${cn}；不能让补位成员跳过必须参加的屏障。`);
     if(cm!==1 || cn!==4 || m!==64 || P!==256) warn.push('这组参数仅推演普通分组。后面的 IOD 例子固定 M=64、1×4、P=256；这里没有把它的 remap 套到新几何。');
