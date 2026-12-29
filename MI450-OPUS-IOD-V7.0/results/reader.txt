@@ -1,0 +1,4 @@
+PASS C++17: task permutations/tails, 64-bit B and MX scale offsets, model home, all 16384 BF16 LDS reads
+PASS 20 MXFP4/MXFP8 pack cases, C++ offsets vs V6.6 B and ScaleB bytes
+PASS 8 CPU BF16 cases, two-source readback and Split-K vs plain matmul
+PASS 1472 host B-producer traces: global K halves, padded LDS, FREE/DATA, waits, ring reuse and tail

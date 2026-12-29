@@ -1,0 +1,6 @@
+ROCm/aiter main 20829516a99efdca11434fa924c83a2d20416225
+PASS current upstream MoE IOD and all unrelated Shuffle functions preserved
+PASS V6.6 pack API, gather, host helper and both pack test files preserved
+PASS opus-iod-v7.0-ws-only.patch: apply check, apply, six source files byte-identical, reverse check
+PASS opus-iod-v7.0-main.patch: apply check, apply, six source files byte-identical, reverse check
+Host model only. HIP builds, GPU numerical results, page home, actual cluster-to-AID association, throughput and traffic unverified.

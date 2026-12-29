@@ -1,0 +1,1023 @@
+diff --git a/csrc/opus_gemm/include/gfx1250/opus_gemm_iod_gfx1250.cuh b/csrc/opus_gemm/include/gfx1250/opus_gemm_iod_gfx1250.cuh
+new file mode 100644
+--- /dev/null
++++ b/csrc/opus_gemm/include/gfx1250/opus_gemm_iod_gfx1250.cuh
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++// Fixed layout shared with shuffle_weight(mode="iod" / "iod_shuffle").
++// All global offsets are byte offsets relative to the packed buffer. The
++// caller must separately establish the physical page phase for locality.
++#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
++#define OPUS_IOD_HD __attribute__((host, device, always_inline))
++#else
++#define OPUS_IOD_HD
++#endif
++
++namespace opus::iod {
++using u64 = unsigned long long;
++inline constexpr unsigned kSlotBytes = 16 * 1024;
++inline constexpr unsigned kUnitN = 128;
++inline constexpr unsigned kUnitRowBytes = 128;
++inline constexpr unsigned kStripeN = 512;
++
++// Plain traits retain the original path. Wrapping the traits selects packed
++// B. Phase = -1 keeps the stock grid order; 0..7 permute complete octets of
++// N clusters. Phase is uniform across the entire launch, never per-WG.
++template<class Base, int Phase = -1>
++struct WithIodB : Base {
++    static_assert(Phase >= -1 && Phase < 8, "expected -1 (linear) or a launch phase 0..7");
++};
++
++template<class T> struct Config {
++    static constexpr bool kIodB = false;
++    static constexpr int kPhase = -1;
++};
++template<class Base, int Phase> struct Config<WithIodB<Base, Phase>> {
++    static constexpr bool kIodB = true;
++    static constexpr int kPhase = Phase;
++};
++
++// The first WS reader consumes two whole 128x64 BF16 units per K step.
++// Reject an empty last split: the stock reducer expects all partials.
++OPUS_IOD_HD constexpr bool valid_ws_shape(int m, int n, int k, int split) {
++    if (m <= 0 || n <= 0 || n % 1024 || k <= 0 || k % 128 || split <= 0) return false;
++    const int steps = k / 128;
++    const int per = 1 + (steps - 1) / split;
++    return u64(split - 1) * per < u64(steps);
++}
++
++// One cluster spans one 512-column stripe. This permutation is bijective
++// for each M tile and split, even for a final incomplete group of eight.
++// The chosen phase affects placement only; it cannot guarantee a local AID.
++OPUS_IOD_HD constexpr unsigned remap_cluster(unsigned c, unsigned count, unsigned phase) {
++    const unsigned base = c & ~7u;
++    if (count - base < 8) return c;
++    const unsigned x = (c + phase) & 7u;
++    return base | ((x & 3u) << 1) | (x >> 2);
++}
++
++// nt, kt are zero-based 128-row / 128-byte *storage* coordinates.
++// KT counts storage units along the entire K axis, including all splits.
++OPUS_IOD_HD constexpr u64 local_index(unsigned nt, unsigned kt, unsigned KT) {
++    return (u64(nt / 8) * 4 + nt % 4) * KT + kt;
++}
++
++OPUS_IOD_HD constexpr u64 slot(unsigned nt, u64 pair) {
++    // Bit 14 selects a slot within the pair. Offset bits 17,20,23,26
++    // are pair bits 2,5,8,11. Solve for bit 14 for the desired stripe.
++    const unsigned home = (nt / 4) & 1u;
++    const u64 side = (home ^ (pair >> 2) ^ (pair >> 5) ^ (pair >> 8) ^ (pair >> 11)) & 1;
++    return 2 * pair + side;
++}
++
++OPUS_IOD_HD constexpr u64 b_offset(unsigned nt, unsigned kt, unsigned KT) {
++    return slot(nt, local_index(nt, kt, KT)) * kSlotBytes;
++}
++
++// MX 1x32 E8M0: base of one scale unit, not its intra-unit shuffle.
++// The BF16 WS pipeline below does not consume scales.
++template<unsigned Bits>
++OPUS_IOD_HD constexpr u64 scale_offset(unsigned nt, unsigned kt, unsigned KT) {
++    static_assert(Bits == 4 || Bits == 8, "MXFP4 / MXFP8 only");
++    constexpr unsigned bytes = kUnitN * (kUnitRowBytes * 8 / Bits / 32);
++    constexpr unsigned per_slot = kSlotBytes / bytes;
++    const u64 q = local_index(nt, kt, KT);
++    return slot(nt, q / per_slot) * kSlotBytes + q % per_slot * bytes;
++}
++
++// Each 128x64 BF16 transfer folds adjacent logical N rows into the two
++// halves of one padded 128-element LDS row. Only change the B read layout,
++// preserving the real WMMA shape, kGrpKB, kReptB and kExpN from T.
++template<class T> struct PairedBRows : T {
++    static_assert(T::kWmmaN == 16 && T::kKHalfElems == 64 && T::kBlockN == 128);
++    static constexpr int kWmmaN = T::kWmmaN / 2;
++};
++
++// Returns an offset in BF16 elements, not bytes, within one ring slot.
++// The remaining N row and K group coordinates come from lane_id / 2.
++OPUS_IOD_HD constexpr int bf16_lds_base(int lane_id, int half, int pitch) {
++    return half * 64 * pitch + (lane_id & 1) * 64;
++}
++} // namespace opus::iod
++#undef OPUS_IOD_HD
+diff --git a/csrc/opus_gemm/include/gfx1250/opus_gemm_pipeline_a16w16_clusterlaunch_tdm_splitk_ws_gfx1250.cuh b/csrc/opus_gemm/include/gfx1250/opus_gemm_pipeline_a16w16_clusterlaunch_tdm_splitk_ws_gfx1250.cuh
+--- a/csrc/opus_gemm/include/gfx1250/opus_gemm_pipeline_a16w16_clusterlaunch_tdm_splitk_ws_gfx1250.cuh
++++ b/csrc/opus_gemm/include/gfx1250/opus_gemm_pipeline_a16w16_clusterlaunch_tdm_splitk_ws_gfx1250.cuh
+@@ -48,6 +48,7 @@
+ #pragma once
+ 
+ #include "opus_gemm_traits_a16w16_gfx1250.cuh"
++#include "opus_gemm_iod_gfx1250.cuh"
+ 
+ #ifdef __HIP_DEVICE_COMPILE__
+ using namespace opus;
+@@ -92,6 +93,19 @@
+     using DataB = typename T::DataB;
+     using DataWS = typename T::DataWS;
+     using DataAcc = typename T::DataAcc;
++    using Iod = opus::iod::Config<T>;
++    if constexpr (Iod::kIodB) {
++        static_assert(std::is_same_v<DataB, opus::bf16_t> && T::kBlockM == 64 &&
++                      T::kBlockN == 128 && T::kBlockK == 128 &&
++                      T::kClusterWgM == 1 && T::kClusterWgN == 4 &&
++                      T::kNumSlots == 3 && T::kWgPerCu == 1,
++                      "packed B: BF16 64x128x128, 1x4 cluster, three slots, one WG/CU");
++        // The host must reject invalid launches. This uniform guard also
++        // protects direct instantiations before any cluster synchronization.
++        if (!opus::iod::valid_ws_shape(kargs.m, kargs.n, kargs.k, kargs.split_k) ||
++            kargs.stride_b != kargs.k) return;
++    }
++
+     DECLARE_NAMED_BARRIERS();   // __nbar_1..__nbar_15 (we use 1..2*kNumSlots <= 6)
+ 
+     // Compile-time named-barrier helpers (id = compile-time constant).
+@@ -159,7 +173,12 @@
+     const int local_x   = (int)__builtin_amdgcn_cluster_workgroup_id_x();   // 0..CWGM-1 (M)
+     const int local_y   = (int)__builtin_amdgcn_cluster_workgroup_id_y();   // 0..CWGN-1 (N)
+     const int tile_row  = (cluster_x * T::kClusterWgM + local_x) * T::kBlockM;
+-    const int tile_col  = (cluster_y * T::kClusterWgN + local_y) * T::kBlockN;
++    // Use the same logical N for B, bounds checks and the workspace store.
++    int task_y = cluster_y;
++    if constexpr (Iod::kPhase >= 0) {
++        task_y = opus::iod::remap_cluster(cluster_y, kargs.n / opus::iod::kStripeN, Iod::kPhase);
++    }
++    const int tile_col  = (task_y * T::kClusterWgN + local_y) * T::kBlockN;
+ 
+     // Whether this workgroup has a tile at all. `tile_row >= m` is exactly
+     // `tile_index >= ceil_div(m, B_M)` because tile_row is that index times B_M, so
+@@ -381,6 +400,53 @@
+                                              (u32_t)gk0, (u32_t)tile_row);
+             w.set_workgroup_mask(mask_a);
+             produce(w, slot_a_e, opus::number<1 + T::kNumSlots>{});       // FREE_A
++        } else if constexpr (Iod::kIodB) {
++            // Wave 1: two 16 KiB sources per K step. Fold the two adjacent
++            // 64-element rows in each source into one padded TDM row.
++            constexpr int rows = T::kBlockN / 2;
++            constexpr int half_e = rows * T::kSmemPitch;
++            static_assert(2 * half_e == slot_b_e);
++            static_assert(rows * T::kTdmK * sizeof(DataB) == opus::iod::kSlotBytes);
++            using HalfB = opus::tdm<DataB, opus::seq<T::kTdmK, rows>, typename T::PaddingAB>;
++            const auto* packed = static_cast<const unsigned char*>(kargs.ptr_b);
++            const unsigned nt = tile_col / opus::iod::kUnitN;
++            const unsigned KT = kargs.k / T::kKHalfElems;
++            constexpr int P = T::kNumSlots;
++
++            // At most three half transfers in flight. Once the next low
++            // half is issued, wait(1) retires both halves of the previous
++            // slot. Publish exactly one DATA signal per K step.
++            for (int base = 0; base < k_steps; base += P) {
++                opus::static_for<P>([&](auto sN) __attribute__((always_inline)) {
++                    constexpr int s = decltype(sN)::value;
++                    constexpr int prev = (s + P - 1) % P;
++                    const int k = base + s;
++                    if (k < k_steps) {
++                        if (base != 0) bjsw(opus::number<1 + 2 * P + s>{});  // FREE_B[s]
++                        const unsigned kt = 2 * (k_step_beg + k);  // global, including split
++                        auto issue = [&](auto hN) __attribute__((always_inline)) {
++                            constexpr int h = decltype(hN)::value;
++                            const auto off = opus::iod::b_offset(nt, kt + h, KT);
++                            auto w = opus::make_tdm<HalfB>(
++                                (u32_t)reinterpret_cast<u64_t>(smem_b), packed + off,
++                                T::kTdmK, rows, T::kTdmK);
++                            w.set_workgroup_mask(mask_b);
++                            w.async_load(s * slot_b_e + h * half_e);  // padded LDS elements
++                        };
++                        issue(opus::number<0>{});
++                        if (k != 0) {
++                            opus::s_wait_tensorcnt<1>();
++                            bjs(opus::number<1 + prev>{});
++                        }
++                        issue(opus::number<1>{});
++                    }
++                });
++            }
++            opus::s_wait_tensorcnt<0>();
++            const int last = (k_steps - 1) % P;
++            opus::static_for<P>([&](auto sN) __attribute__((always_inline)) {
++                if (last == decltype(sN)::value) bjs(opus::number<1 + decltype(sN)::value>{});
++            });
+         } else {  // wave_id == 1 -> B
+             auto w = opus::make_tdm<WindowB>((u32_t)reinterpret_cast<u64_t>(smem_b), kargs.ptr_b,
+                                              (u32_t)kargs.k, (u32_t)kargs.n, (u64_t)stride_b,
+@@ -407,7 +473,8 @@
+         seq<T::kTileM, T::kTileN, T::kTileK>{},
+         seq<T::kWmmaM, T::kWmmaN, T::kWmmaK>{}, wmma_adaptor_swap_ab{});
+     auto u_ra = make_layout_ra_ctdm<T>(lane_id, wave_m);
+-    auto u_rb = make_layout_rb_ctdm<T>(lane_id, wave_n);
++    using ReadB = std::conditional_t<Iod::kIodB, opus::iod::PairedBRows<T>, T>;
++    auto u_rb = make_layout_rb_ctdm<ReadB>(Iod::kIodB ? lane_id / 2 : lane_id, wave_n);
+ 
+     // WMMA source regs: 3-deep ring so a round's ds_load never overwrites VGPRs a
+     // still-running (multi-cycle) WMMA of a recent round reads (WMMA-source WAR,
+@@ -437,7 +504,9 @@
+         // accounting stays exact per round.
+         auto do_load = [&](int half, int buf) __attribute__((always_inline)) {
+             auto sa = make_smem(smem_a + s*slot_a + half*T::kKHalfElems);
+-            auto sb = make_smem(smem_b + s*slot_b + half*T::kKHalfElems);
++            const int b_base = Iod::kIodB ? opus::iod::bf16_lds_base(lane_id, half, T::kSmemPitch)
++                                         : half * T::kKHalfElems;
++            auto sb = make_smem(smem_b + s*slot_b + b_base);
+             if constexpr (AFirst) { v_a[buf] = load<T::kVecA>(sa, u_ra); v_b[buf] = load<T::kVecB>(sb, u_rb); }
+             else                  { v_b[buf] = load<T::kVecB>(sb, u_rb); v_a[buf] = load<T::kVecA>(sa, u_ra); }
+             __builtin_amdgcn_sched_barrier(0);
+diff --git a/aiter/ops/shuffle.py b/aiter/ops/shuffle.py
+--- a/aiter/ops/shuffle.py
++++ b/aiter/ops/shuffle.py
+@@ -52,11 +52,25 @@
+     return out.view(x_type)
+ 
+ 
+-def shuffle_mxfp8fp4_scale(src: torch.Tensor) -> torch.Tensor:
+-    """gfx1250 mxfp8fp4 GEMM e8m0 block-scale preshuffle.
+-
+-    Scale buffer is row-major ``[rows, K/32]`` (e8m0, one byte per 32-K block).
+-    """
++def shuffle_mxfp8fp4_scale(
++    src: torch.Tensor,
++    *,
++    mode: str = "shuffle",
++    weight: torch.Tensor | None = None,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Shuffle raw 1x32 E8M0 [N, K/32]. The default is the original 32x4 layout.
++
++    For gfx1250 IOD pass the matching weight, e.g. weight=B_iod. The
++    weight provides geometry only. "iod" keeps each scale unit row-major,
++    "iod_shuffle" also packs 32x4 panels. Padded results use [slots, 16384].
++    """
++    if mode != "shuffle" or out is not None or getattr(src, "aiter_iod_packed", False):
++        from aiter.ops.opus.gemm_gfx1250_iod import prepare_scale
++
++        nt, kt, bits, dst = prepare_scale(src, weight, mode, out)
++        return _iod_gather(src, dst, nt, kt, mode, bits, is_scale=True)
++
+     x_type = src.dtype
+     s = src.view(torch.uint8)
+ 
+@@ -180,6 +194,42 @@
+     )
+ 
+ 
++def _iod_gather(src, out, nt, kt, mode, bits, *, is_scale=False):
++    # One storage unit spans 128 rows. The N stripe toggles every four units.
++    # Both B and ScaleB use the same unit coordinates, with separate slot counts.
++    row_bytes = src.nbytes // (nt * kt * 128)
++    unit = 128 * row_bytes
++    per_slot = 16384 // unit
++    x = src.view(torch.uint8).view(nt, 128, kt, row_bytes).transpose(1, 2)
++    if mode == "iod_shuffle":
++        rows, cols = (32, 4) if is_scale else (16, 16)
++        x = x.view(nt, kt, 128 // rows, rows, row_bytes // cols, cols).transpose(3, 4)
++
++    # Invert the home mapping for each output slot. Gather directly into out.
++    i = torch.arange(out.numel() // unit, device=src.device, dtype=torch.int64)
++    slot = i // per_slot
++    home = (slot ^ (slot >> 3) ^ (slot >> 6) ^ (slot >> 9) ^ (slot >> 12)) & 1
++    units_per_home = nt * kt // 2
++    q = (slot // 2 * per_slot + i % per_slot).clamp_max_(units_per_home - 1)
++    local_n = q // kt
++    n_idx = local_n // 4 * 8 + home * 4 + local_n % 4
++    dst = out.view(i.numel(), *x.shape[2:])
++    torch.ops.aten.index.Tensor_out(x, [n_idx, q % kt], out=dst)
++    tail = units_per_home % per_slot
++    if tail:
++        out.view(-1, 16384)[-2:, tail * unit:].fill_(0x7F)
++
++    shape = src.shape if out.numel() == src.nbytes else (-1, 16384)
++    result = out.view(src.dtype).view(shape)
++    for t in (out, result):
++        t.aiter_iod_packed = True
++        t.aiter_iod_role = "ScaleB" if is_scale else "B"
++        t.aiter_iod_mode = mode
++        t.aiter_iod_bits = bits
++        t.aiter_iod_source_shape = tuple(src.shape)
++    return result
++
++
+ def shuffle_weight(
+     x: torch.Tensor,
+     layout=(16, 16),
+@@ -189,9 +239,26 @@
+     pad_k_to: int = 0,
+     allow_unaligned_k: bool = False,
+     alloc=None,
+-) -> torch.Tensor:
+-    """``alloc(shape, dtype, device)``, when given, allocates the 16x16-tile
+-    shuffled output (not the ``is_guinterleave`` one)."""
++    *,
++    mode: str = "shuffle",
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Shuffle B and return a single weight tensor.
++
++    The default layout supports alloc(shape, dtype, device) for 16x16 tiles.
++    On gfx1250, "iod" packs row-major units and "iod_shuffle" also packs
++    16x16-byte panels. For IOD, supply either a uint8 out buffer or alloc.
++    Omit both to allocate the output internally.
++    """
++    if mode != "shuffle" or out is not None or getattr(x, "aiter_iod_packed", False):
++        from aiter.ops.opus.gemm_gfx1250_iod import prepare_weight
++
++        nt, kt, bits, b_out = prepare_weight(
++            x, mode, out, alloc, layout, use_int4, is_guinterleave,
++            gate_up, pad_k_to, allow_unaligned_k,
++        )
++        return _iod_gather(x, b_out, nt, kt, mode, bits)
++
+     # With allow_unaligned_k, the CK 2-stage FP8 MoE kernels can use a weight whose K is
+     # not a multiple of BK. Other kernels may not support these layouts, so by default
+     # the weight's K must still be a multiple of BK.
+diff --git a/aiter/ops/opus/gemm_gfx1250_iod.py b/aiter/ops/opus/gemm_gfx1250_iod.py
+new file mode 100644
+--- /dev/null
++++ b/aiter/ops/opus/gemm_gfx1250_iod.py
+@@ -0,0 +1,148 @@
++# SPDX-License-Identifier: MIT
++"""Host checks and output allocation for gfx1250 OPUS IOD preprocessing.
++
++Only the IOD paths in aiter.ops.shuffle import this module. It has no HIP
++initialization, GEMM launch, or dependencies on the shuffle implementation.
++The fixed storage mapping requires a matching GEMM reader and physical phase.
++"""
++
++import torch
++
++
++def _iod_check_input(t, name, *, reference=False):
++    if not (
++        isinstance(t, torch.Tensor)
++        and t.device.type in ("cpu", "cuda")
++        and t.layout == torch.strided
++        and t.ndim == 2
++        and t.is_contiguous()
++        and t.numel() > 0
++    ):
++        raise ValueError(f"{name} must be a nonempty contiguous 2D tensor")
++    if reference and getattr(t, "aiter_iod_packed", False):
++        if (
++            getattr(t, "aiter_iod_role", None) != "B"
++            or getattr(t, "aiter_iod_source_shape", None) != tuple(t.shape)
++        ):
++            raise ValueError("weight must be the returned IOD B tensor, not a scale or block view")
++        return
++    if (
++        getattr(t, "aiter_iod_packed", False)
++        or getattr(t, "is_shuffled", False)
++        or getattr(t, "aiter_shuffle_layout", None) is not None
++        or getattr(t, "aiter_gfx1250_shuffled", False)
++    ):
++        raise ValueError(f"IOD requires raw {name}")
++
++
++def _iod_geometry(w, *, reference=False):
++    if w is None:
++        raise ValueError("B is required")
++    _iod_check_input(w, "B", reference=reference)
++    if w.device.type == "cuda":
++        if torch.version.hip is None:
++            raise RuntimeError("GPU IOD requires ROCm gfx1250")
++        props = torch.cuda.get_device_properties(w.device)
++        if getattr(props, "gcnArchName", "").split(":")[0] != "gfx1250":
++            raise RuntimeError("GPU IOD requires ROCm gfx1250")
++
++    n, width = w.shape[0], w.shape[1] * w.element_size()
++    if n % 1024 or width % 128:
++        raise ValueError("IOD requires N divisible by 1024 and row bytes divisible by 128")
++    if w.dtype in (torch.bfloat16, torch.float16):
++        bits = 16
++    elif w.dtype == getattr(torch, "float4_e2m1fn_x2", None):
++        bits = 4
++    elif w.dtype in (
++        torch.float8_e4m3fn, torch.float8_e4m3fnuz,
++        torch.float8_e5m2, torch.float8_e5m2fnuz,
++    ):
++        bits = 8
++    elif w.dtype == torch.uint8:
++        # For B alone, the 128-byte row layout is identical for MX4 and MX8.
++        bits = getattr(w, "aiter_iod_bits", None) if reference else None
++        if bits not in (None, 4, 8):
++            raise ValueError("invalid uint8 weight precision")
++    else:
++        raise ValueError(f"unsupported IOD weight dtype: {w.dtype}")
++
++    return n // 128, width // 128, bits
++
++
++def _iod_buffer(src, out, alloc=None, *, weight=None):
++    if out is not None and alloc is not None:
++        raise ValueError("use either out or alloc")
++    # Each home uses one slot of a 32 KiB pair, including the final partial pair.
++    size = ((src.nbytes + 32767) // 32768) * 32768
++    shape = torch.Size((size // 16384, 16384))
++    if out is None:
++        out = (
++            torch.empty(shape, dtype=torch.uint8, device=src.device)
++            if alloc is None
++            else alloc(shape, torch.uint8, src.device)
++        )
++    if (
++        not isinstance(out, torch.Tensor)
++        or out.dtype != torch.uint8 or out.device != src.device
++        or out.layout != torch.strided or not out.is_contiguous()
++        or out.shape not in ((size,), shape)
++        or out.storage_offset() % src.element_size()
++        or out.data_ptr() % src.element_size()
++    ):
++        raise ValueError(f"expected contiguous, aligned uint8 output of shape {shape} or ({size},)")
++    # A caller-supplied buffer or allocator may alias an input.
++    for other in (src, weight):
++        if other is not None and -out.nbytes < out.data_ptr() - other.data_ptr() < other.nbytes:
++            raise ValueError("IOD output must not overlap an input")
++    return out
++
++
++def _check_mode(mode):
++    if mode == "shuffle":
++        raise ValueError("ordinary shuffle expects raw input without IOD packing options")
++    if mode not in ("iod", "iod_shuffle"):
++        raise ValueError("mode must be 'shuffle', 'iod' or 'iod_shuffle'")
++
++
++def prepare_weight(
++    w, mode, out, alloc, layout, use_int4, is_guinterleave,
++    gate_up, pad_k_to, allow_unaligned_k,
++):
++    """Validate B and prepare its single IOD output."""
++    _check_mode(mode)
++    if (
++        layout != (16, 16) or use_int4 or is_guinterleave
++        or gate_up or pad_k_to or allow_unaligned_k
++    ):
++        raise ValueError("ordinary shuffle flags require mode='shuffle'")
++    nt, kt, bits = _iod_geometry(w)
++    if bits == 16 and mode != "iod":
++        raise ValueError("16-bit B requires mode='iod'")
++    return nt, kt, bits, _iod_buffer(w, out, alloc)
++
++
++def prepare_scale(scale, weight, mode, out):
++    """Use B only as a shape/dtype reference. Never re-pack or write B."""
++    _check_mode(mode)
++    if weight is None:
++        raise ValueError("ScaleB IOD requires the corresponding weight= tensor")
++    if scale is None:
++        raise ValueError("expected raw ScaleB")
++    nt, kt, bits = _iod_geometry(weight, reference=True)
++    if bits == 16:
++        raise ValueError("16-bit B does not support MX ScaleB")
++    _iod_check_input(scale, "ScaleB")
++    if (
++        scale.device != weight.device
++        or scale.dtype not in (torch.uint8, getattr(torch, "float8_e8m0fnu", None))
++        or scale.shape[0] != weight.shape[0]
++    ):
++        raise ValueError("expected E8M0 or uint8 ScaleB [N,K/32] on B's device")
++    # For uint8 B, only the 1x32 scale shape disambiguates MXFP4 and MXFP8.
++    k = scale.shape[1] * 32
++    width = weight.shape[1] * weight.element_size()
++    if bits is None:
++        bits = 4 if k == 2 * width else 8
++    if k * bits != width * 8:
++        raise ValueError("ScaleB must match B's logical K with one scale per 32 elements")
++    return nt, kt, bits, _iod_buffer(scale, out, weight=weight)
+diff --git a/op_tests/test_shuffle_iod_gfx1250.py b/op_tests/test_shuffle_iod_gfx1250.py
+new file mode 100644
+--- /dev/null
++++ b/op_tests/test_shuffle_iod_gfx1250.py
+@@ -0,0 +1,340 @@
++# SPDX-License-Identifier: MIT
++"""Standalone checks of the fixed gfx1250 packer. GPU checks are opt-in."""
++import ast
++import importlib.util
++import inspect
++import os
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++
++def _load_shuffle():
++    # Import the actual implementation without initializing the AITER HIP runtime.
++    src = Path(__file__).resolve().parents[1] / "aiter/ops/shuffle.py"
++    tree = ast.parse(src.read_text(encoding="utf-8"))
++    tree.body = [
++        node for node in tree.body
++        if not (isinstance(node, ast.ImportFrom) and node.module.startswith("aiter."))
++    ]
++    ns = {}
++    exec(compile(tree, str(src), "exec"), ns)
++    return ns["shuffle_weight"]
++
++
++shuffle = _load_shuffle()
++scale_shuffle = shuffle.__globals__["shuffle_mxfp8fp4_scale"]
++FP4 = getattr(torch, "float4_e2m1fn_x2", None)
++FP8 = torch.float8_e4m3fn
++E8M0 = getattr(torch, "float8_e8m0fnu", torch.uint8)
++
++
++@pytest.fixture(scope="module", autouse=True)
++def local_iod_checks():
++    """Load the real host helpers without requiring HIP for the offline tests."""
++    if os.getenv("AITER_TEST_IOD_GPU") == "1":
++        yield
++        return
++    path = Path(__file__).resolve().parents[1] / "aiter/ops/opus/gemm_gfx1250_iod.py"
++    name = "aiter.ops.opus.gemm_gfx1250_iod"
++    spec = importlib.util.spec_from_file_location(name, path)
++    checks = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(checks)
++    with pytest.MonkeyPatch.context() as mp:
++        mp.setitem(sys.modules, name, checks)
++        yield
++
++
++def _raw(rows=1024, cols=128):
++    return torch.randint(
++        256, (rows, cols), dtype=torch.uint8, device="cpu",
++        generator=torch.Generator(device="cpu").manual_seed(1250),
++    )
++
++
++def test_public_api():
++    params = inspect.signature(shuffle).parameters
++    assert tuple(params) == (
++        "x", "layout", "use_int4", "is_guinterleave", "gate_up", "pad_k_to",
++        "allow_unaligned_k", "alloc", "mode", "out",
++    )
++    assert params["mode"].default == "shuffle"
++    assert params["alloc"].default is None and params["out"].default is None
++    for key in ("mode", "out"):
++        assert params[key].kind == inspect.Parameter.KEYWORD_ONLY
++    scale_params = inspect.signature(scale_shuffle).parameters
++    assert tuple(scale_params) == ("src", "mode", "weight", "out")
++    assert scale_params["mode"].default == "shuffle"
++    for fn in (shuffle, scale_shuffle):
++        with pytest.raises(TypeError, match="weight_bits"):
++            fn(_raw(), mode="iod", weight_bits=4)
++        with pytest.raises(ValueError, match="mode"):
++            fn(_raw(), mode="none")
++    with pytest.raises(ValueError, match="weight="):
++        scale_shuffle(_raw(), mode="iod")
++    with pytest.raises(ValueError, match="B is required"):
++        shuffle(None, mode="iod")
++
++
++@pytest.mark.parametrize("mode", ["iod", "iod_shuffle"])
++def test_weight_rejects_combined_call(mode):
++    b, s = _raw(), _raw(1024, 4)
++    dst_b = torch.full((b.nbytes,), 67, dtype=torch.uint8, device="cpu")
++    dst_s = torch.full((32768,), 83, dtype=torch.uint8, device="cpu")
++    with pytest.raises(TypeError, match="scale"):
++        shuffle(b, mode=mode, scale=s)
++    with pytest.raises((TypeError, ValueError)):
++        shuffle(b, mode=mode, out=(dst_b, dst_s))
++    assert (dst_b == 67).all() and (dst_s == 83).all()
++
++
++def test_default_shuffle(monkeypatch):
++    # The ordinary path must work without an IOD module or architecture query.
++    monkeypatch.setitem(sys.modules, "aiter.ops.opus.gemm_gfx1250_iod", None)
++    b, s = _raw(32, 128), _raw(33, 8)
++    padded = torch.nn.functional.pad(s, (0, 0, 0, 31), value=0x7F)
++    expect_b = b.unfold(0, 16, 16).unfold(1, 16, 16).reshape_as(b)
++    expect_s = padded.unfold(0, 32, 32).unfold(1, 4, 4).reshape_as(padded)
++    for kwargs in ({}, {"mode": "shuffle"}):
++        assert torch.equal(shuffle(b, **kwargs), expect_b)
++        assert torch.equal(scale_shuffle(s, **kwargs), expect_s)
++
++
++@pytest.mark.parametrize("bits", [4, 8])
++@pytest.mark.parametrize("mode", ["iod", "iod_shuffle"])
++def test_separate_scale(bits, mode):
++    b, s = _raw(), _raw(1024, 32 // bits)
++    packed_b = shuffle(b, mode=mode)
++    before = packed_b.clone()
++    actual = scale_shuffle(s, weight=packed_b, mode=mode)
++    assert actual.aiter_iod_bits == bits and actual.aiter_iod_role == "ScaleB"
++    external = torch.empty(32768, dtype=torch.uint8, device="cpu")
++    got = scale_shuffle(s, weight=b, mode=mode, out=external)
++    assert got.data_ptr() == external.data_ptr() and torch.equal(got, actual)
++    with pytest.raises(ValueError, match="overlap"):
++        scale_shuffle(s, weight=packed_b, mode=mode, out=packed_b.flatten()[:32768])
++    with pytest.raises(TypeError, match="alloc"):
++        scale_shuffle(s, weight=b, mode=mode, alloc=torch.empty)
++    with pytest.raises(ValueError, match="ScaleB"):
++        scale_shuffle(_raw(1024, 6), weight=packed_b, mode=mode)
++    with pytest.raises(ValueError, match="raw"):
++        scale_shuffle(actual, weight=packed_b, mode=mode)
++    with pytest.raises(ValueError, match="weight"):
++        scale_shuffle(s, weight=actual, mode=mode)
++    with pytest.raises(ValueError, match="raw"):
++        scale_shuffle(actual)
++    assert torch.equal(before, packed_b)
++
++
++@pytest.mark.parametrize("rows", [32, 33, 1024])
++@pytest.mark.parametrize("dtype", list(dict.fromkeys((torch.uint8, E8M0))))
++def test_ordinary_scale_keeps_upstream_return(rows, dtype):
++    s = _raw(rows, 8)
++    raw = s.view(dtype)
++    padded = torch.nn.functional.pad(s, (0, 0, 0, (-rows) % 32), value=0x7F)
++    expected = padded.unfold(0, 32, 32).unfold(1, 4, 4).reshape_as(padded)
++    for kwargs in ({}, {"mode": "shuffle"}):
++        result = scale_shuffle(raw, **kwargs)
++        assert result.dtype == dtype and result.shape == expected.shape
++        assert torch.equal(result.view(torch.uint8), expected)
++        assert not hasattr(result, "aiter_mx_scale_shuffled")
++        assert not hasattr(result, "aiter_iod_packed")
++
++
++def test_single_gather_per_entry(monkeypatch):
++    raw = _raw().view(FP8)
++    s = _raw(1024, 4)
++    ns = scale_shuffle.__globals__
++    gather = ns["_iod_gather"]
++    calls = []
++
++    def observe(src, *args, **kwargs):
++        calls.append((src is raw, src is s, kwargs.get("is_scale", False)))
++        return gather(src, *args, **kwargs)
++
++    monkeypatch.setitem(ns, "_iod_gather", observe)
++    b = shuffle(raw, mode="iod_shuffle")
++    assert isinstance(b, torch.Tensor) and b.aiter_iod_role == "B"
++    assert calls == [(True, False, False)]
++    calls.clear()
++    result = scale_shuffle(s, weight=b, mode="iod")
++    assert calls == [(False, True, True)]
++    assert result.aiter_iod_mode == "iod" and b.aiter_iod_mode == "iod_shuffle"
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, FP4, FP8, torch.uint8])
++@pytest.mark.parametrize("mode", ["iod", "iod_shuffle"])
++def test_weight_only(dtype, mode):
++    if dtype is None:
++        pytest.skip("no packed FP4 dtype")
++    raw = _raw(2048, 384)
++    b = raw.view(dtype)
++    if dtype in (torch.bfloat16, torch.float16) and mode == "iod_shuffle":
++        with pytest.raises(ValueError, match="16-bit"):
++            shuffle(b, mode=mode)
++        return
++    before = raw.clone()
++    result = shuffle(b, mode=mode)
++    assert torch.equal(before, raw)
++    assert result.dtype == dtype and result.shape == b.shape
++    assert result.aiter_iod_packed and result.aiter_iod_mode == mode
++    # Check each original unit against the address model, independently of the packer.
++    slots = result.view(torch.uint8).view(-1, 16384)
++    for i in range(16):
++        for j in range(3):
++            q = (i // 8 * 4 + i % 4) * 3 + j
++            addr = q * 32768
++            home = sum((addr >> bit) & 1 for bit in (14, 17, 20, 23, 26)) % 2
++            slot = 2 * q + (home ^ ((i // 4) % 2))
++            x = raw[i * 128 : (i + 1) * 128, j * 128 : (j + 1) * 128]
++            if mode == "iod_shuffle":
++                x = x.unfold(0, 16, 16).unfold(1, 16, 16)
++            assert torch.equal(slots[slot], x.flatten())
++
++
++@pytest.mark.parametrize("bits", [4, 8])
++@pytest.mark.parametrize("mode", ["iod", "iod_shuffle"])
++def test_independent_storage_and_inference(bits, mode):
++    b = _raw()
++    scale = _raw(1024, 32 // bits).view(E8M0)
++    old_scale = scale.view(torch.uint8).clone()
++    raw_b = shuffle(b, mode=mode)
++    raw_s = scale_shuffle(scale, weight=raw_b, mode=mode)
++    assert raw_b.aiter_iod_bits is None and raw_s.aiter_iod_bits == bits
++    assert torch.equal(old_scale, scale.view(torch.uint8))
++    assert raw_s.dtype == scale.dtype and raw_s.shape == (2, 16384)
++    assert raw_s.aiter_iod_source_shape == scale.shape
++    dtype = FP4 if bits == 4 else FP8
++    if dtype is not None:
++        bp = shuffle(b.view(dtype), mode=mode)
++        sp = scale_shuffle(scale, weight=bp, mode=mode)
++        assert bp.aiter_iod_bits == sp.aiter_iod_bits == bits
++        assert torch.equal(bp.view(torch.uint8), raw_b)
++        assert torch.equal(sp.view(torch.uint8), raw_s.view(torch.uint8))
++        with pytest.raises(ValueError, match="ScaleB"):
++            scale_shuffle(_raw(1024, 4 if bits == 4 else 8), weight=bp, mode=mode)
++
++    storage = torch.empty(b.nbytes + 32768, dtype=torch.uint8, device="cpu")
++    b_out, s_out = storage[:b.nbytes], storage[b.nbytes:]
++    bp = shuffle(b, mode=mode, out=b_out)
++    sp = scale_shuffle(scale, weight=bp, mode=mode, out=s_out)
++    assert bp.data_ptr() == b_out.data_ptr() and sp.data_ptr() == s_out.data_ptr()
++    assert torch.equal(bp, raw_b) and torch.equal(sp.view(torch.uint8), raw_s.view(torch.uint8))
++    calls = []
++
++    def alloc(shape, dtype, device):
++        calls.append(torch.empty(shape, dtype=dtype, device=device))
++        return calls[-1]
++
++    bp = shuffle(b, mode=mode, alloc=alloc)
++    assert len(calls) == 1 and bp.data_ptr() == calls[0].data_ptr()
++    assert torch.equal(bp, raw_b)
++    with pytest.raises(ValueError, match="raw"):
++        shuffle(bp, mode=mode)
++    with pytest.raises(ValueError, match="raw"):
++        scale_shuffle(sp, weight=bp, mode=mode)
++
++
++def test_reject_invalid_before_write():
++    b = _raw().view(FP8)
++    s = _raw(1024, 4)
++    out = torch.full((b.nbytes,), 67, dtype=torch.uint8, device="cpu")
++    other = torch.full((2, 16384), 83, dtype=torch.uint8, device="cpu")
++    for invalid in (s.float(), s[:, ::2], s[:512], _raw(1024, 8)):
++        with pytest.raises(ValueError):
++            scale_shuffle(invalid, weight=b, mode="iod", out=other)
++    with pytest.raises(ValueError, match="ScaleB"):
++        scale_shuffle(_raw(1024, 6), weight=b.view(torch.uint8), mode="iod")
++    for invalid in (out, other[:1], b.view(torch.uint8).flatten()[:32768]):
++        with pytest.raises(ValueError):
++            scale_shuffle(s, weight=b, mode="iod", out=invalid)
++    with pytest.raises(ValueError, match="overlap"):
++        scale_shuffle(other.flatten()[:4096].view_as(s), weight=b, mode="iod", out=other)
++    assert (other == 83).all()
++    with pytest.raises(ValueError, match="overlap"):
++        shuffle(b, mode="iod", out=b.view(torch.uint8).flatten())
++    with pytest.raises(ValueError, match="out or alloc"):
++        shuffle(b, mode="iod", out=out, alloc=torch.empty)
++    with pytest.raises(ValueError):
++        shuffle(b, mode="iod", alloc=lambda *args: None)
++    with pytest.raises(ValueError):
++        scale_shuffle(s, weight=_raw().view(torch.float16), mode="iod")
++    with pytest.raises(ValueError):
++        shuffle(b, mode="iod", pad_k_to=128)
++    for invalid in (b[:512], b[:, :64], b.float(), b.T):
++        with pytest.raises(ValueError):
++            shuffle(invalid, mode="iod", out=out)
++    assert (out == 67).all()
++
++
++@pytest.mark.parametrize("arch", ["gfx950", "gfx12500", "gfx1250:xnack-"])
++@pytest.mark.parametrize("entry", ["weight", "scale"])
++def test_device_gate(monkeypatch, arch, entry):
++    class DeviceOne(torch.Tensor):
++        @property
++        def device(self):
++            return torch.device("cuda:1")
++
++    def props(device):
++        assert device == torch.device("cuda:1")
++        return SimpleNamespace(gcnArchName=arch)
++
++    class Allocated(Exception):
++        pass
++
++    def alloc(*args, **kwargs):
++        raise Allocated()
++
++    monkeypatch.setattr(torch.version, "hip", "mock")
++    monkeypatch.setattr(torch.cuda, "get_device_properties", props)
++    b = _raw().view(FP8).as_subclass(DeviceOne)
++    error = Allocated if arch == "gfx1250:xnack-" else RuntimeError
++    if entry == "weight":
++        with pytest.raises(error):
++            shuffle(b, mode="iod", alloc=alloc)
++    else:
++        s = _raw(1024, 4).as_subclass(DeviceOne)
++        # The ScaleB entry allocates internally. Stop before the first device write.
++        with monkeypatch.context() as mp:
++            mp.setattr(torch, "empty", alloc)
++            with pytest.raises(error):
++                scale_shuffle(s, weight=b, mode="iod_shuffle")
++
++
++@pytest.mark.skipif(os.getenv("AITER_TEST_IOD_GPU") != "1", reason="opt-in gfx1250 test")
++@pytest.mark.parametrize("bits", [4, 8, 16])
++@pytest.mark.parametrize("mode", ["iod", "iod_shuffle"])
++def test_iod_gpu(bits, mode):
++    assert torch.version.hip and torch.cuda.device_count() == 1
++    assert torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx1250"
++    from aiter.ops.shuffle import shuffle_mxfp8fp4_scale, shuffle_weight
++
++    if bits == 16:
++        b = _raw().view(torch.bfloat16)
++        if mode == "iod_shuffle":
++            with pytest.raises(ValueError):
++                shuffle_weight(b.cuda(), mode=mode)
++        else:
++            result = shuffle_weight(b.cuda(), mode=mode)
++            assert torch.equal(result.view(torch.uint8).cpu(), shuffle(b, mode=mode).view(torch.uint8))
++        return
++    dtype = (FP4 or torch.uint8) if bits == 4 else FP8
++    for n, kt in ((1024, 3), (8192, 1)):
++        b, s = _raw(n, 128 * kt), _raw(n, (32 // bits) * kt)
++        bp = shuffle(b.view(dtype), mode=mode)
++        sp = scale_shuffle(s.view(E8M0), weight=bp, mode=mode)
++        raw_b = b.cuda().view(dtype)
++        raw_s = s.cuda().view(E8M0)
++        gpu_b = shuffle_weight(raw_b, mode=mode)
++        gpu_s = shuffle_mxfp8fp4_scale(raw_s, weight=gpu_b, mode=mode)
++        b_out = torch.empty(b.nbytes, dtype=torch.uint8, device=raw_b.device)
++        s_out = torch.empty(sp.nbytes, dtype=torch.uint8, device=raw_s.device)
++        ext_b = shuffle_weight(raw_b, mode=mode, out=b_out)
++        ext_s = shuffle_mxfp8fp4_scale(raw_s, weight=raw_b, mode=mode, out=s_out)
++        assert ext_b.data_ptr() == b_out.data_ptr() and ext_s.data_ptr() == s_out.data_ptr()
++        for a, ref in ((gpu_b, bp), (gpu_s, sp), (ext_b, bp), (ext_s, sp)):
++            assert a.shape == ref.shape and a.dtype == ref.dtype
++            assert torch.equal(a.view(torch.uint8).cpu(), ref.view(torch.uint8))
+diff --git a/op_tests/test_iod_scale.py b/op_tests/test_iod_scale.py
+new file mode 100644
+--- /dev/null
++++ b/op_tests/test_iod_scale.py
+@@ -0,0 +1,189 @@
++# SPDX-License-Identifier: MIT
++"""CPU reader for the fixed MX B and 1x32 E8M0 ScaleB storage contracts.
++
++These checks derive offsets from logical coordinates without the packer's
++layout helpers. Predicted homes refer to byte offsets with zero base phase.
++"""
++
++import runpy
++from pathlib import Path
++
++import pytest
++import torch
++
++
++_api = runpy.run_path(str(Path(__file__).with_name("test_shuffle_iod_gfx1250.py")))
++shuffle, scale_shuffle = _api["shuffle"], _api["scale_shuffle"]
++local_iod_checks = _api["local_iod_checks"]
++MODES = ("iod", "iod_shuffle")
++
++
++@pytest.fixture(scope="module", params=[8, 4], ids=["mxfp8", "mxfp4"])
++def fixed_mx(request):
++    """Pack each pair once, then share it across every BN and BK below."""
++    bits = request.param
++    # Three 1024-row pairs leave the last 32 KiB scale pair partially full.
++    n, k = 3072, 512
++    gen = torch.Generator(device="cpu").manual_seed(1250 + bits)
++
++    def integers(low, high, shape):
++        return torch.randint(low, high, shape, device="cpu", generator=gen)
++
++    a = integers(-2, 3, (5, k)).float()
++    values = integers(-3, 4, (n, k))
++    if bits == 8:
++        raw = values.float().to(torch.float8_e4m3fn).view(torch.uint8)
++    else:
++        # E2M1 codes for -3, -2, -1, 0, 1, 2, 3. Even K is the low nibble.
++        codes = torch.tensor([13, 12, 10, 0, 2, 4, 5], dtype=torch.uint8, device="cpu")
++        nibble = codes[values + 3]
++        raw = nibble[:, ::2] | (nibble[:, 1::2] << 4)
++    exponents = integers(0, 3, (n, k // 32))
++    scale = (127 + exponents).byte()
++    scale_input = scale.view(getattr(torch, "float8_e8m0fnu", torch.uint8))
++    factors = torch.tensor([1, 2, 4], device="cpu")[exponents]
++    scaled = values.view(n, -1, 32) * factors.unsqueeze(-1)
++    reference = a @ scaled.reshape(n, k).float().T
++    weights, scales = {}, {}
++    for weight_mode in MODES:
++        # Both MX widths use uint8 B here. Scale shape disambiguates them.
++        b = shuffle(raw, mode=weight_mode)
++        assert b.aiter_iod_mode == weight_mode and b.aiter_iod_bits is None
++        assert b.shape == raw.shape and b.dtype == raw.dtype
++        weights[weight_mode] = b
++        for scale_mode in MODES:
++            s = scale_shuffle(scale_input, weight=b, mode=scale_mode)
++            assert s.aiter_iod_mode == scale_mode and s.aiter_iod_bits == bits
++            assert s.shape == (4, 16384) and s.dtype == scale_input.dtype
++            blocks = s.view(torch.uint8)
++            assert (blocks[-2:, 8192:] == 0x7F).all()
++            if scale_mode in scales:
++                assert torch.equal(scales[scale_mode], blocks)
++            scales[scale_mode] = blocks
++    # Fixed FP8 scale units have just four columns, so the 32x4
++    # permutation leaves them unchanged. FP4 units span two panels in K.
++    assert torch.equal(scales["iod"], scales["iod_shuffle"]) == (bits == 8)
++    assert not torch.equal(weights["iod"], weights["iod_shuffle"])
++    return bits, raw, scale, weights, scales, a, reference
++
++
++def _home(address):
++    return sum((address >> bit) & 1 for bit in (14, 17, 20, 23, 26)) % 2
++
++
++def _slot(pair, target):
++    slot = 2 * pair
++    if _home(slot * 16384) != target:
++        slot += 1
++    assert _home(slot * 16384) == _home((slot + 1) * 16384 - 1) == target
++    return slot
++
++
++def _decode(raw, scale, bits):
++    if bits == 8:
++        w = raw.contiguous().view(torch.float8_e4m3fn).float()
++    else:
++        magnitude = torch.tensor(
++            [0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device="cpu"
++        )
++        code = torch.stack((raw & 15, raw >> 4), dim=-1).flatten(1)
++        w = magnitude[(code & 7).long()] * (1 - 2 * (code >> 3).float())
++    factors = torch.exp2(scale.float() - 127).unsqueeze(-1)
++    return (w.view(w.size(0), -1, 32) * factors).flatten(1)
++
++
++@pytest.mark.parametrize("bn", [128, 256, 512])
++@pytest.mark.parametrize("bk", [128, 256, 512])
++@pytest.mark.parametrize("weight_mode", MODES)
++@pytest.mark.parametrize("scale_mode", MODES)
++def test_fixed_mx_reader(fixed_mx, bn, bk, weight_mode, scale_mode):
++    bits, raw, scale, weights, scale_buffers, a, reference = fixed_mx
++    packed, packed_scale = weights[weight_mode], scale_buffers[scale_mode]
++    n, k = raw.size(0), a.size(1)
++    unit_k = 1024 // bits
++    scale_unit = 128 * (unit_k // 32)
++    if weight_mode == "iod":
++        boxes = packed.view(-1, 128, 128)
++    else:
++        boxes = packed.view(-1, 8, 8, 16, 16)
++    if scale_mode == "iod":
++        scales = packed_scale.view(-1, 128, unit_k // 32)
++    else:
++        scales = packed_scale.view(-1, 4, unit_k // 128, 32, 4)
++    assert boxes.data_ptr() == packed.data_ptr()
++    assert scales.data_ptr() == packed_scale.data_ptr()
++    y = torch.zeros_like(reference)
++    for n0 in range(0, n, bn):
++        ns = slice(n0, n0 + bn)
++        for k0 in range(0, k, bk):
++            b_tile = torch.empty((bn, bk * bits // 8), dtype=torch.uint8, device="cpu")
++            s_tile = torch.empty((bn, bk // 32), dtype=torch.uint8, device="cpu")
++            for r in range(0, bn, 128):
++                nt = (n0 + r) // 128
++                local_n = nt // 8 * 4 + nt % 4
++                target = (n0 + r) // 512 % 2
++                for c in range(0, bk, 128):
++                    # A 128-K read uses one FP8 box or half of one FP4 box.
++                    kt, inner_k = divmod(k0 + c, unit_k)
++                    q = local_n * (k // unit_k) + kt
++                    b_slot = _slot(q, target)
++                    qs, lane = divmod(q, 16384 // scale_unit)
++                    s_slot = _slot(qs, target)
++                    s_index = s_slot * (16384 // scale_unit) + lane
++                    assert _home(s_index * scale_unit) == _home(b_slot * 16384)
++                    if weight_mode == "iod":
++                        j = inner_k * bits // 8
++                        panel = boxes[b_slot, :, j : j + 16 * bits]
++                    else:
++                        j = inner_k * bits // 128  # 16-byte vectors within each row
++                        panel = boxes[b_slot, :, j : j + bits].transpose(1, 2)
++                    start = c * bits // 8
++                    b_tile[r : r + 128, start : start + 16 * bits] = panel.reshape(
++                        128, 16 * bits
++                    )
++                    if scale_mode == "iod":
++                        g = inner_k // 32
++                        sf = scales[s_index, :, g : g + 4]
++                    else:
++                        sf = scales[s_index, :, inner_k // 128].reshape(128, 4)
++                    s_tile[r : r + 128, c // 32 : c // 32 + 4] = sf
++
++            assert torch.equal(b_tile, raw[ns, k0 * bits // 8 : (k0 + bk) * bits // 8])
++            assert torch.equal(s_tile, scale[ns, k0 // 32 : (k0 + bk) // 32])
++            y[:, ns] += a[:, k0 : k0 + bk] @ _decode(b_tile, s_tile, bits).T
++    assert torch.equal(y, reference)
++
++
++@pytest.mark.parametrize("bits", [4, 8])
++@pytest.mark.parametrize("scale_mode", MODES)
++def test_odd_kt_scale_slots(bits, scale_mode):
++    # KT=33 spans PA[17] and PA[20] in the ScaleB stream for either precision.
++    n, steps = 8192, 33
++    groups = 32 // bits
++    dtype = torch.float8_e4m3fn if bits == 8 else getattr(torch, "float4_e2m1fn_x2", None)
++    if dtype is None:
++        pytest.skip("no native packed FP4")
++    b = torch.zeros((n, steps * 128), dtype=torch.uint8, device="cpu").view(dtype)
++    s = torch.randint(
++        256, (n, steps * groups), generator=torch.Generator(device="cpu").manual_seed(64),
++        dtype=torch.uint8, device="cpu",
++    )
++    packed_b = shuffle(b, mode="iod_shuffle")
++    packed_s = scale_shuffle(s, weight=packed_b, mode=scale_mode)
++    assert packed_b.aiter_iod_bits == packed_s.aiter_iod_bits == bits
++    assert packed_s.aiter_iod_mode == scale_mode
++    assert packed_b.dtype == dtype and packed_b.shape == b.shape
++    assert packed_s.shape == s.shape and packed_s.dtype == s.dtype
++    slots = packed_s.view(-1, 16384)
++    width = 128 * groups
++    # Forward map every original scale unit into a pair of 16 KiB slots.
++    for nt in range(n // 128):
++        rows = s[nt * 128 : (nt + 1) * 128]
++        for kt in range(steps):
++            q = (nt // 8 * 4 + nt % 4) * steps + kt
++            pair, start = divmod(q * width, 16384)
++            slot = _slot(pair, (nt // 4) % 2)
++            panel = rows[:, kt * groups : (kt + 1) * groups]
++            if scale_mode == "iod_shuffle":
++                panel = panel.unfold(0, 32, 32).unfold(1, 4, 4)
++            assert torch.equal(slots[slot, start : start + width], panel.flatten())

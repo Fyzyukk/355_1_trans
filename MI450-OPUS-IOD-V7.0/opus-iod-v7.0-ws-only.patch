@@ -1,0 +1,224 @@
+diff --git a/csrc/opus_gemm/include/gfx1250/opus_gemm_iod_gfx1250.cuh b/csrc/opus_gemm/include/gfx1250/opus_gemm_iod_gfx1250.cuh
+new file mode 100644
+--- /dev/null
++++ b/csrc/opus_gemm/include/gfx1250/opus_gemm_iod_gfx1250.cuh
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++// Fixed layout shared with shuffle_weight(mode="iod" / "iod_shuffle").
++// All global offsets are byte offsets relative to the packed buffer. The
++// caller must separately establish the physical page phase for locality.
++#if defined(__HIP__) || defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
++#define OPUS_IOD_HD __attribute__((host, device, always_inline))
++#else
++#define OPUS_IOD_HD
++#endif
++
++namespace opus::iod {
++using u64 = unsigned long long;
++inline constexpr unsigned kSlotBytes = 16 * 1024;
++inline constexpr unsigned kUnitN = 128;
++inline constexpr unsigned kUnitRowBytes = 128;
++inline constexpr unsigned kStripeN = 512;
++
++// Plain traits retain the original path. Wrapping the traits selects packed
++// B. Phase = -1 keeps the stock grid order; 0..7 permute complete octets of
++// N clusters. Phase is uniform across the entire launch, never per-WG.
++template<class Base, int Phase = -1>
++struct WithIodB : Base {
++    static_assert(Phase >= -1 && Phase < 8, "expected -1 (linear) or a launch phase 0..7");
++};
++
++template<class T> struct Config {
++    static constexpr bool kIodB = false;
++    static constexpr int kPhase = -1;
++};
++template<class Base, int Phase> struct Config<WithIodB<Base, Phase>> {
++    static constexpr bool kIodB = true;
++    static constexpr int kPhase = Phase;
++};
++
++// The first WS reader consumes two whole 128x64 BF16 units per K step.
++// Reject an empty last split: the stock reducer expects all partials.
++OPUS_IOD_HD constexpr bool valid_ws_shape(int m, int n, int k, int split) {
++    if (m <= 0 || n <= 0 || n % 1024 || k <= 0 || k % 128 || split <= 0) return false;
++    const int steps = k / 128;
++    const int per = 1 + (steps - 1) / split;
++    return u64(split - 1) * per < u64(steps);
++}
++
++// One cluster spans one 512-column stripe. This permutation is bijective
++// for each M tile and split, even for a final incomplete group of eight.
++// The chosen phase affects placement only; it cannot guarantee a local AID.
++OPUS_IOD_HD constexpr unsigned remap_cluster(unsigned c, unsigned count, unsigned phase) {
++    const unsigned base = c & ~7u;
++    if (count - base < 8) return c;
++    const unsigned x = (c + phase) & 7u;
++    return base | ((x & 3u) << 1) | (x >> 2);
++}
++
++// nt, kt are zero-based 128-row / 128-byte *storage* coordinates.
++// KT counts storage units along the entire K axis, including all splits.
++OPUS_IOD_HD constexpr u64 local_index(unsigned nt, unsigned kt, unsigned KT) {
++    return (u64(nt / 8) * 4 + nt % 4) * KT + kt;
++}
++
++OPUS_IOD_HD constexpr u64 slot(unsigned nt, u64 pair) {
++    // Bit 14 selects a slot within the pair. Offset bits 17,20,23,26
++    // are pair bits 2,5,8,11. Solve for bit 14 for the desired stripe.
++    const unsigned home = (nt / 4) & 1u;
++    const u64 side = (home ^ (pair >> 2) ^ (pair >> 5) ^ (pair >> 8) ^ (pair >> 11)) & 1;
++    return 2 * pair + side;
++}
++
++OPUS_IOD_HD constexpr u64 b_offset(unsigned nt, unsigned kt, unsigned KT) {
++    return slot(nt, local_index(nt, kt, KT)) * kSlotBytes;
++}
++
++// MX 1x32 E8M0: base of one scale unit, not its intra-unit shuffle.
++// The BF16 WS pipeline below does not consume scales.
++template<unsigned Bits>
++OPUS_IOD_HD constexpr u64 scale_offset(unsigned nt, unsigned kt, unsigned KT) {
++    static_assert(Bits == 4 || Bits == 8, "MXFP4 / MXFP8 only");
++    constexpr unsigned bytes = kUnitN * (kUnitRowBytes * 8 / Bits / 32);
++    constexpr unsigned per_slot = kSlotBytes / bytes;
++    const u64 q = local_index(nt, kt, KT);
++    return slot(nt, q / per_slot) * kSlotBytes + q % per_slot * bytes;
++}
++
++// Each 128x64 BF16 transfer folds adjacent logical N rows into the two
++// halves of one padded 128-element LDS row. Only change the B read layout,
++// preserving the real WMMA shape, kGrpKB, kReptB and kExpN from T.
++template<class T> struct PairedBRows : T {
++    static_assert(T::kWmmaN == 16 && T::kKHalfElems == 64 && T::kBlockN == 128);
++    static constexpr int kWmmaN = T::kWmmaN / 2;
++};
++
++// Returns an offset in BF16 elements, not bytes, within one ring slot.
++// The remaining N row and K group coordinates come from lane_id / 2.
++OPUS_IOD_HD constexpr int bf16_lds_base(int lane_id, int half, int pitch) {
++    return half * 64 * pitch + (lane_id & 1) * 64;
++}
++} // namespace opus::iod
++#undef OPUS_IOD_HD
+diff --git a/csrc/opus_gemm/include/gfx1250/opus_gemm_pipeline_a16w16_clusterlaunch_tdm_splitk_ws_gfx1250.cuh b/csrc/opus_gemm/include/gfx1250/opus_gemm_pipeline_a16w16_clusterlaunch_tdm_splitk_ws_gfx1250.cuh
+--- a/csrc/opus_gemm/include/gfx1250/opus_gemm_pipeline_a16w16_clusterlaunch_tdm_splitk_ws_gfx1250.cuh
++++ b/csrc/opus_gemm/include/gfx1250/opus_gemm_pipeline_a16w16_clusterlaunch_tdm_splitk_ws_gfx1250.cuh
+@@ -48,6 +48,7 @@
+ #pragma once
+ 
+ #include "opus_gemm_traits_a16w16_gfx1250.cuh"
++#include "opus_gemm_iod_gfx1250.cuh"
+ 
+ #ifdef __HIP_DEVICE_COMPILE__
+ using namespace opus;
+@@ -92,6 +93,19 @@
+     using DataB = typename T::DataB;
+     using DataWS = typename T::DataWS;
+     using DataAcc = typename T::DataAcc;
++    using Iod = opus::iod::Config<T>;
++    if constexpr (Iod::kIodB) {
++        static_assert(std::is_same_v<DataB, opus::bf16_t> && T::kBlockM == 64 &&
++                      T::kBlockN == 128 && T::kBlockK == 128 &&
++                      T::kClusterWgM == 1 && T::kClusterWgN == 4 &&
++                      T::kNumSlots == 3 && T::kWgPerCu == 1,
++                      "packed B: BF16 64x128x128, 1x4 cluster, three slots, one WG/CU");
++        // The host must reject invalid launches. This uniform guard also
++        // protects direct instantiations before any cluster synchronization.
++        if (!opus::iod::valid_ws_shape(kargs.m, kargs.n, kargs.k, kargs.split_k) ||
++            kargs.stride_b != kargs.k) return;
++    }
++
+     DECLARE_NAMED_BARRIERS();   // __nbar_1..__nbar_15 (we use 1..2*kNumSlots <= 6)
+ 
+     // Compile-time named-barrier helpers (id = compile-time constant).
+@@ -159,7 +173,12 @@
+     const int local_x   = (int)__builtin_amdgcn_cluster_workgroup_id_x();   // 0..CWGM-1 (M)
+     const int local_y   = (int)__builtin_amdgcn_cluster_workgroup_id_y();   // 0..CWGN-1 (N)
+     const int tile_row  = (cluster_x * T::kClusterWgM + local_x) * T::kBlockM;
+-    const int tile_col  = (cluster_y * T::kClusterWgN + local_y) * T::kBlockN;
++    // Use the same logical N for B, bounds checks and the workspace store.
++    int task_y = cluster_y;
++    if constexpr (Iod::kPhase >= 0) {
++        task_y = opus::iod::remap_cluster(cluster_y, kargs.n / opus::iod::kStripeN, Iod::kPhase);
++    }
++    const int tile_col  = (task_y * T::kClusterWgN + local_y) * T::kBlockN;
+ 
+     // Whether this workgroup has a tile at all. `tile_row >= m` is exactly
+     // `tile_index >= ceil_div(m, B_M)` because tile_row is that index times B_M, so
+@@ -381,6 +400,53 @@
+                                              (u32_t)gk0, (u32_t)tile_row);
+             w.set_workgroup_mask(mask_a);
+             produce(w, slot_a_e, opus::number<1 + T::kNumSlots>{});       // FREE_A
++        } else if constexpr (Iod::kIodB) {
++            // Wave 1: two 16 KiB sources per K step. Fold the two adjacent
++            // 64-element rows in each source into one padded TDM row.
++            constexpr int rows = T::kBlockN / 2;
++            constexpr int half_e = rows * T::kSmemPitch;
++            static_assert(2 * half_e == slot_b_e);
++            static_assert(rows * T::kTdmK * sizeof(DataB) == opus::iod::kSlotBytes);
++            using HalfB = opus::tdm<DataB, opus::seq<T::kTdmK, rows>, typename T::PaddingAB>;
++            const auto* packed = static_cast<const unsigned char*>(kargs.ptr_b);
++            const unsigned nt = tile_col / opus::iod::kUnitN;
++            const unsigned KT = kargs.k / T::kKHalfElems;
++            constexpr int P = T::kNumSlots;
++
++            // At most three half transfers in flight. Once the next low
++            // half is issued, wait(1) retires both halves of the previous
++            // slot. Publish exactly one DATA signal per K step.
++            for (int base = 0; base < k_steps; base += P) {
++                opus::static_for<P>([&](auto sN) __attribute__((always_inline)) {
++                    constexpr int s = decltype(sN)::value;
++                    constexpr int prev = (s + P - 1) % P;
++                    const int k = base + s;
++                    if (k < k_steps) {
++                        if (base != 0) bjsw(opus::number<1 + 2 * P + s>{});  // FREE_B[s]
++                        const unsigned kt = 2 * (k_step_beg + k);  // global, including split
++                        auto issue = [&](auto hN) __attribute__((always_inline)) {
++                            constexpr int h = decltype(hN)::value;
++                            const auto off = opus::iod::b_offset(nt, kt + h, KT);
++                            auto w = opus::make_tdm<HalfB>(
++                                (u32_t)reinterpret_cast<u64_t>(smem_b), packed + off,
++                                T::kTdmK, rows, T::kTdmK);
++                            w.set_workgroup_mask(mask_b);
++                            w.async_load(s * slot_b_e + h * half_e);  // padded LDS elements
++                        };
++                        issue(opus::number<0>{});
++                        if (k != 0) {
++                            opus::s_wait_tensorcnt<1>();
++                            bjs(opus::number<1 + prev>{});
++                        }
++                        issue(opus::number<1>{});
++                    }
++                });
++            }
++            opus::s_wait_tensorcnt<0>();
++            const int last = (k_steps - 1) % P;
++            opus::static_for<P>([&](auto sN) __attribute__((always_inline)) {
++                if (last == decltype(sN)::value) bjs(opus::number<1 + decltype(sN)::value>{});
++            });
+         } else {  // wave_id == 1 -> B
+             auto w = opus::make_tdm<WindowB>((u32_t)reinterpret_cast<u64_t>(smem_b), kargs.ptr_b,
+                                              (u32_t)kargs.k, (u32_t)kargs.n, (u64_t)stride_b,
+@@ -407,7 +473,8 @@
+         seq<T::kTileM, T::kTileN, T::kTileK>{},
+         seq<T::kWmmaM, T::kWmmaN, T::kWmmaK>{}, wmma_adaptor_swap_ab{});
+     auto u_ra = make_layout_ra_ctdm<T>(lane_id, wave_m);
+-    auto u_rb = make_layout_rb_ctdm<T>(lane_id, wave_n);
++    using ReadB = std::conditional_t<Iod::kIodB, opus::iod::PairedBRows<T>, T>;
++    auto u_rb = make_layout_rb_ctdm<ReadB>(Iod::kIodB ? lane_id / 2 : lane_id, wave_n);
+ 
+     // WMMA source regs: 3-deep ring so a round's ds_load never overwrites VGPRs a
+     // still-running (multi-cycle) WMMA of a recent round reads (WMMA-source WAR,
+@@ -437,7 +504,9 @@
+         // accounting stays exact per round.
+         auto do_load = [&](int half, int buf) __attribute__((always_inline)) {
+             auto sa = make_smem(smem_a + s*slot_a + half*T::kKHalfElems);
+-            auto sb = make_smem(smem_b + s*slot_b + half*T::kKHalfElems);
++            const int b_base = Iod::kIodB ? opus::iod::bf16_lds_base(lane_id, half, T::kSmemPitch)
++                                         : half * T::kKHalfElems;
++            auto sb = make_smem(smem_b + s*slot_b + b_base);
+             if constexpr (AFirst) { v_a[buf] = load<T::kVecA>(sa, u_ra); v_b[buf] = load<T::kVecB>(sb, u_rb); }
+             else                  { v_b[buf] = load<T::kVecB>(sb, u_rb); v_a[buf] = load<T::kVecA>(sa, u_ra); }
+             __builtin_amdgcn_sched_barrier(0);
